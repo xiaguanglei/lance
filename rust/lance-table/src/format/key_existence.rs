@@ -28,6 +28,10 @@ use lance_core::utils::bloomfilter::sbbf::{Sbbf, SbbfBuilder};
 pub const BLOOM_FILTER_DEFAULT_NUMBER_OF_ITEMS: u64 = 8192;
 pub const BLOOM_FILTER_DEFAULT_PROBABILITY: f64 = 0.00057;
 
+// One valid split-block Bloom filter block with every bit clear.
+const EMPTY_BLOOM_BLOCK: [u8; 32] = [0; 32];
+const EMPTY_BLOOM_BITS: u32 = EMPTY_BLOOM_BLOCK.len() as u32 * 8;
+
 /// Key value for conflict detection.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum KeyValue {
@@ -130,6 +134,16 @@ impl KeyExistenceFilterBuilder {
             },
         }
     }
+
+    /// Builds a compact empty filter when execution proves that it inserted no rows.
+    /// An empty builder alone does not prove that all inserted keys were captured.
+    pub fn build_for_insert_count(&self, num_inserted_rows: u64) -> KeyExistenceFilter {
+        if num_inserted_rows == 0 && self.is_empty() {
+            KeyExistenceFilter::empty(self.field_ids.clone())
+        } else {
+            self.build()
+        }
+    }
 }
 
 impl From<&KeyExistenceFilterBuilder> for pb_actions::KeyExistenceFilter {
@@ -183,6 +197,19 @@ impl ParsedKeyExistenceFilter<'_> {
 }
 
 impl KeyExistenceFilter {
+    /// Records a primary-key conflict dependency for an operation that inserts no rows.
+    pub fn empty(field_ids: Vec<i32>) -> Self {
+        Self {
+            field_ids,
+            filter: FilterType::Bloom {
+                bitmap: EMPTY_BLOOM_BLOCK.to_vec(),
+                num_bits: EMPTY_BLOOM_BITS,
+                number_of_items: BLOOM_FILTER_DEFAULT_NUMBER_OF_ITEMS,
+                probability: BLOOM_FILTER_DEFAULT_PROBABILITY,
+            },
+        }
+    }
+
     pub fn from_bloom_filter(bloom: &KeyExistenceFilterBuilder) -> Self {
         bloom.build()
     }
@@ -214,8 +241,12 @@ impl KeyExistenceFilter {
     }
 
     /// Check if two filters intersect. Returns (has_intersection, might_be_false_positive).
-    /// Errors if bloom filter configs don't match.
+    /// A compact empty filter cannot intersect any filter. Otherwise, mismatched Bloom
+    /// filter configurations are an error.
     pub fn intersects(&self, other: &Self) -> Result<(bool, bool)> {
+        if self.is_compact_empty_bloom() || other.is_compact_empty_bloom() {
+            return Ok((false, false));
+        }
         match (&self.filter, &other.filter) {
             (FilterType::ExactSet(a), FilterType::ExactSet(b)) => {
                 Ok((a.iter().any(|h| b.contains(h)), false))
@@ -250,6 +281,19 @@ impl KeyExistenceFilter {
                 Ok((has, has))
             }
         }
+    }
+
+    fn is_compact_empty_bloom(&self) -> bool {
+        matches!(
+            &self.filter,
+            FilterType::Bloom {
+                bitmap,
+                num_bits: EMPTY_BLOOM_BITS,
+                number_of_items: BLOOM_FILTER_DEFAULT_NUMBER_OF_ITEMS,
+                probability,
+            } if *probability == BLOOM_FILTER_DEFAULT_PROBABILITY
+                && bitmap.as_slice() == EMPTY_BLOOM_BLOCK.as_slice()
+        )
     }
 
     /// Whether `key` might have been recorded in this filter.
@@ -1267,5 +1311,36 @@ mod tests {
         assert_eq!(a.intersects(&b).unwrap(), (false, false));
         let shared = filter((1_000_000..1_000_500).chain([17]));
         assert!(shared.intersects(&a).unwrap().0);
+    }
+
+    #[test]
+    fn test_compact_empty_inserted_keys_filter() {
+        let mut builder = KeyExistenceFilterBuilder::new(vec![1]);
+        let empty = builder.build_for_insert_count(0);
+        let message = pb_actions::KeyExistenceFilter::from(&empty);
+        let full = pb_actions::KeyExistenceFilter::from(&builder.build());
+        assert!(prost::Message::encoded_len(&message) < 64);
+        assert!(prost::Message::encoded_len(&full) > 16 * 1024);
+        let empty = KeyExistenceFilter::try_from(&message).unwrap();
+        empty.validate().unwrap();
+
+        // An empty builder can also mean that an inserted key was not captured.
+        let uncaptured = builder.build_for_insert_count(1);
+        assert_eq!(uncaptured, builder.build());
+
+        builder.insert(KeyValue::Int64(42)).unwrap();
+        let inserted = builder.build_for_insert_count(1);
+        assert_eq!(empty.intersects(&inserted).unwrap(), (false, false));
+        assert_eq!(inserted.intersects(&empty).unwrap(), (false, false));
+        assert_eq!(inserted.intersects(&inserted).unwrap(), (true, true));
+
+        // The older decoder's missing-data fallback must still be conservative.
+        let unknown = KeyExistenceFilter::try_from(&pb_actions::KeyExistenceFilter {
+            field_ids: vec![1],
+            data: None,
+        })
+        .unwrap();
+        assert_eq!(inserted.intersects(&unknown).unwrap(), (true, true));
+        assert_eq!(unknown.intersects(&inserted).unwrap(), (true, true));
     }
 }

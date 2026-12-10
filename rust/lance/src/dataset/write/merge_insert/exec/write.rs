@@ -1385,13 +1385,12 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
             let merge_state =
                 Mutex::into_inner(merge_state).expect("MergeState lock should be available");
             let delete_row_addrs_clone = merge_state.delete_row_addrs;
-            let inserted_rows_filter = if is_primary_key {
-                Some(KeyExistenceFilter::from_bloom_filter(
-                    &merge_state.inserted_rows_filter,
-                ))
-            } else {
-                None
-            };
+            let num_inserted_rows = merge_state.metrics.num_inserted_rows.value() as u64;
+            let inserted_rows_filter = is_primary_key.then(|| {
+                merge_state
+                    .inserted_rows_filter
+                    .build_for_insert_count(num_inserted_rows)
+            });
 
             let (updated_fragments, removed_fragment_ids) =
                 match apply_deletions(&dataset, &delete_row_addrs_clone).await {

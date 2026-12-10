@@ -963,18 +963,22 @@ async fn test_skip_auto_cleanup() {
 }
 
 #[rstest::rstest]
-#[case::scan(false, false, true, "id")]
-#[case::indexed(false, true, true, "id")]
-#[case::indexed_partial(true, true, true, "id")]
-#[case::undeclared(false, true, false, "id")]
-#[case::undeclared_partial(true, true, false, "id")]
-#[case::other_key(false, true, true, "value")]
+#[case::scan(false, false, true, "id", true)]
+#[case::indexed(false, true, true, "id", true)]
+#[case::indexed_partial(true, true, true, "id", true)]
+#[case::scan_update(false, false, true, "id", false)]
+#[case::indexed_update(false, true, true, "id", false)]
+#[case::indexed_partial_update(true, true, true, "id", false)]
+#[case::undeclared(false, true, false, "id", true)]
+#[case::undeclared_partial(true, true, false, "id", true)]
+#[case::other_key(false, true, true, "value", true)]
 #[tokio::test]
 async fn test_transaction_inserted_rows_filter_roundtrip(
     #[case] is_partial: bool,
     #[case] use_index: bool,
     #[case] has_primary_key: bool,
     #[case] on: &str,
+    #[case] has_insert: bool,
 ) {
     let mut id_field = Field::new("id", DataType::UInt32, false);
     if has_primary_key {
@@ -1020,7 +1024,7 @@ async fn test_transaction_inserted_rows_filter_roundtrip(
     }
     let dataset = Arc::new(dataset);
 
-    // Only key 3 is inserted; key 1 is updated and must not enter the filter.
+    // Key 1 is updated. If present in the source, only key 3 is inserted.
     let new_batch = RecordBatch::try_new(
         schema,
         vec![
@@ -1030,17 +1034,29 @@ async fn test_transaction_inserted_rows_filter_roundtrip(
         ],
     )
     .unwrap();
+    let new_batch = if has_insert {
+        new_batch
+    } else {
+        new_batch.slice(0, 1)
+    };
     let new_batch = if is_partial {
         // Omit the nullable payload and put the key after the value.
         new_batch.project(&[1, 0]).unwrap()
     } else {
         new_batch
     };
-    let mut expected = KeyExistenceFilterBuilder::new(vec![dataset.schema().field(on).unwrap().id]);
-    expected
-        .insert(extract_key_value_from_batch(&new_batch, 1, &[on.to_string()]).unwrap())
-        .unwrap();
-    let expected = (has_primary_key && on == "id").then(|| expected.build());
+    let expected = (has_primary_key && on == "id").then(|| {
+        let field_ids = vec![dataset.schema().field(on).unwrap().id];
+        if has_insert {
+            let mut builder = KeyExistenceFilterBuilder::new(field_ids);
+            builder
+                .insert(extract_key_value_from_batch(&new_batch, 1, &[on.to_string()]).unwrap())
+                .unwrap();
+            builder.build()
+        } else {
+            KeyExistenceFilter::empty(field_ids)
+        }
+    });
 
     let UncommittedMergeInsert {
         transaction,
@@ -1061,6 +1077,16 @@ async fn test_transaction_inserted_rows_filter_roundtrip(
         .execute(transaction)
         .await
         .unwrap();
+    if !has_insert {
+        assert_eq!(committed.count_rows(None).await.unwrap(), 3);
+        assert_eq!(
+            committed
+                .count_rows(Some("id = 1 AND value = 2".to_owned()))
+                .await
+                .unwrap(),
+            1
+        );
+    }
     let tx_path = committed.manifest().transaction_file.clone().unwrap();
     let tx_read = read_transaction_file(
         dataset.table_state.object_store.as_ref(),

@@ -30,7 +30,7 @@ use roaring::RoaringTreemap;
 use crate::Dataset;
 use crate::dataset::transaction::{Operation, Transaction, UpdateMode};
 use crate::dataset::write::merge_insert::assign_action::Action;
-use crate::dataset::write::merge_insert::inserted_rows::KeyExistenceFilterBuilder;
+use crate::dataset::write::merge_insert::inserted_rows::KeyExistenceFilter;
 use crate::dataset::write::merge_insert::{
     MERGE_ACTION_COLUMN, MergeInsertParams, MergeStats, SourceDedupeBehavior,
     create_duplicate_row_error, resolve_target_bases,
@@ -354,7 +354,7 @@ impl ExecutionPlan for DeleteOnlyMergeInsertExec {
             let inserted_rows_filter = if params.deletes_only_unmatched_targets() {
                 params
                     .primary_key_field_ids(dataset.schema())
-                    .map(|ids| KeyExistenceFilterBuilder::new(ids).build())
+                    .map(KeyExistenceFilter::empty)
             } else {
                 None
             };

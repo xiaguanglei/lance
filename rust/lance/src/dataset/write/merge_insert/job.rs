@@ -1900,6 +1900,17 @@ impl MergeInsertJob {
         let deleted_rows = merger.deleted_rows.clone();
         let updating_row_ids = merger.updating_row_ids.clone();
         let inserted_rows_filter = merger.inserted_rows_filter.clone();
+        let build_inserted_rows_filter = || -> Result<Option<KeyExistenceFilter>> {
+            let num_inserted_rows = merge_statistics
+                .lock()
+                .map_err(|_| Error::internal("Merge insert statistics lock poisoned"))?
+                .num_inserted_rows;
+            Ok(inserted_rows_filter
+                .lock()
+                .map_err(|_| Error::internal("Merge insert key filter lock poisoned"))?
+                .as_ref()
+                .map(|filter| filter.build_for_insert_count(num_inserted_rows)))
+        };
         let order_updates_first = merger.with_row_id;
         let merger_schema = merger.output_schema().clone();
         let stream = joined
@@ -1997,11 +2008,7 @@ impl MergeInsertJob {
             )
             .await?;
 
-            let inserted_rows_filter = inserted_rows_filter
-                .lock()
-                .map_err(|_| Error::internal("Merge insert key filter lock poisoned"))?
-                .as_ref()
-                .map(KeyExistenceFilterBuilder::build);
+            let inserted_rows_filter = build_inserted_rows_filter()?;
             let moved = moved_rows.is_some();
             let operation = Operation::Update {
                 removed_fragment_ids,
@@ -2140,11 +2147,7 @@ impl MergeInsertJob {
             };
 
             // Commit updated and new fragments
-            let inserted_rows_filter = inserted_rows_filter
-                .lock()
-                .map_err(|_| Error::internal("Merge insert key filter lock poisoned"))?
-                .as_ref()
-                .map(KeyExistenceFilterBuilder::build);
+            let inserted_rows_filter = build_inserted_rows_filter()?;
             let operation = Operation::Update {
                 removed_fragment_ids,
                 updated_fragments: old_fragments,
