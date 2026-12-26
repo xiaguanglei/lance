@@ -115,6 +115,7 @@ use std::{
 use tracing::Instrument;
 use uuid::Uuid;
 
+mod small_batch;
 mod source_stats;
 
 const MIN_TARGET_ROWS_FOR_SOURCE_STATS: usize = 1_000_000;
@@ -1234,6 +1235,21 @@ impl MergeInsertJob {
             target_provider = target_provider.with_row_created_at_version()?;
         }
         let target_provider: Arc<dyn TableProvider> = Arc::new(target_provider);
+        if build_side == BuildSideChoice::Auto
+            && source_mode == SourceProviderMode::StableSnapshot
+            && let Some(plan) = self
+                .plan_small_batch(route, &provider, &target_provider, &source_budget)
+                .await?
+        {
+            return Ok(PlannedMerge {
+                plan,
+                budget: source_budget,
+                build_plan: BuildPlan::Source {
+                    fallback_to_target: false,
+                },
+                condition_target_columns: condition_target_cols,
+            });
+        }
         // FirstSeen must observe the caller's source order even though the join can
         // reorder batches. Deduplicating source partitions sequentially before
         // the join fixes the winner at that contract boundary.
@@ -1294,7 +1310,8 @@ impl MergeInsertJob {
                         prepared_source,
                     )
                     .await?;
-                let target_bytes = self.target_build_bytes(&source_plan, &inputs.target);
+                let target_bytes = projected_scan_schema(&source_plan, &inputs.target)
+                    .and_then(|schema| self.target_build_bytes(schema.as_arrow()));
                 let source_bytes = in_memory_build_bytes(&inputs.source).await;
                 let build_plan = choose_build_side(
                     target_bytes,
@@ -1510,14 +1527,9 @@ impl MergeInsertJob {
     }
 
     /// Estimated peak bytes of a hash-join build over the target, or `None`
-    /// when the optimized `plan` projects a variable-width target column (or a
+    /// when the scan projects a variable-width target column (or a
     /// fragment lacks a row count), whose size cannot be known before reading.
-    fn target_build_bytes(
-        &self,
-        plan: &LogicalPlan,
-        target: &Arc<dyn TableProvider>,
-    ) -> Option<u64> {
-        let projected = projected_scan_schema(plan, target)?;
+    fn target_build_bytes(&self, projected: &Schema) -> Option<u64> {
         let row_bytes = projected
             .fields()
             .iter()

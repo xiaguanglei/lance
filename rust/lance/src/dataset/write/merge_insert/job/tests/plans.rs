@@ -813,6 +813,10 @@ async fn test_analyze_plan_reports_the_given_source_shape() {
     assert!(stats.bytes_written > 0);
     assert_eq!(report.fragments_touched, Some(1));
     assert!(report.execution.plan.contains("DataSourceExec"));
+    assert!(report.execution.plan.contains("CooperativeExec"));
+    // A materialized full-row merge can plan its hash join directly. Every
+    // joined row has a source, so it needs no extra source-presence column.
+    assert!(!report.execution.plan.contains(MERGE_SOURCE_SENTINEL));
     assert_eq!(report.joins.len(), 1);
     assert!(matches!(
         report.joins[0].strategy,
@@ -860,6 +864,82 @@ async fn test_analyze_plan_reports_the_given_source_shape() {
         streaming.contains("join_type=Right"),
         "nothing is swapped without source statistics:\n{streaming}"
     );
+}
+
+#[rstest::rstest]
+#[case::updates_only(WhenMatched::UpdateAll, WhenNotMatched::DoNothing, 8, 0)]
+#[case::upsert(WhenMatched::UpdateAll, WhenNotMatched::InsertAll, 8, 2)]
+#[case::find_or_create(WhenMatched::DoNothing, WhenNotMatched::InsertAll, 0, 2)]
+#[tokio::test]
+async fn small_batch_preserves_null_keys_and_repeated_targets(
+    #[case] matched: WhenMatched,
+    #[case] unmatched: WhenNotMatched,
+    #[case] updates: u64,
+    #[case] inserts: u64,
+    #[values(false, true)] stable: bool,
+) {
+    let target = record_batch!(
+        ("value", Int32, [10, 20, 30, 40]),
+        ("key", Int32, [Some(1), Some(2), Some(3), None])
+    )
+    .unwrap();
+    let ds = InsertBuilder::new("memory://")
+        .with_params(&WriteParams {
+            max_rows_per_file: 16,
+            enable_stable_row_ids: stable,
+            ..Default::default()
+        })
+        .execute(vec![target; 8])
+        .await
+        .unwrap();
+    let source = record_batch!(
+        ("value", Int32, [11, 41, 51]),
+        ("key", Int32, [Some(1), Some(4), None])
+    )
+    .unwrap();
+    let (merged, stats) = MergeInsertBuilder::try_new(Arc::new(ds), vec!["key".into()])
+        .unwrap()
+        .when_matched(matched)
+        .when_not_matched(unmatched)
+        .try_build()
+        .unwrap()
+        .execute_batches(vec![source])
+        .await
+        .unwrap();
+    assert_eq!(
+        (stats.num_updated_rows, stats.num_inserted_rows),
+        (updates, inserts)
+    );
+    let batch = merged.scan().with_row_id().try_into_batch().await.unwrap();
+    let keys = batch["key"].as_primitive::<Int32Type>();
+    let values = batch["value"].as_primitive::<Int32Type>();
+    let ids = batch[ROW_ID].as_primitive::<UInt64Type>();
+    let mut actual = keys
+        .iter()
+        .zip(values.values().iter().copied())
+        .collect::<Vec<_>>();
+    let mut expected = [
+        (Some(1), if updates > 0 { 11 } else { 10 }),
+        (Some(2), 20),
+        (Some(3), 30),
+        (None, 40),
+    ]
+    .repeat(8);
+    if inserts > 0 {
+        expected.extend([(Some(4), 41), (None, 51)]);
+    }
+    actual.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(actual, expected);
+    if stable {
+        let mut kept = ids
+            .iter()
+            .zip(keys.iter())
+            .filter_map(|(id, key)| (key == Some(1)).then_some(id.unwrap()))
+            .collect::<Vec<_>>();
+        kept.sort_unstable();
+        assert_eq!(kept, (0..32).step_by(4).collect::<Vec<u64>>());
+    }
 }
 
 #[tokio::test]

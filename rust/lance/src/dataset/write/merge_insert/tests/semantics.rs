@@ -603,6 +603,7 @@ async fn test_merge_insert_with_action_column() {
 async fn test_duplicate_rowid_detection(
     #[values(false, true)] is_full_schema: bool,
     #[values(true, false)] enable_stable_row_ids: bool,
+    #[values(true, false)] materialized: bool,
 ) {
     let test_uri = "memory://test_duplicate_rowid_multi_fragment.lance";
 
@@ -645,10 +646,12 @@ async fn test_duplicate_rowid_detection(
         .try_build()
         .unwrap();
 
-    let reader = Box::new(RecordBatchIterator::new([Ok(source_batch)], schema.clone()));
-    let stream = reader_to_stream(reader);
-
-    let result = job.execute(stream).await;
+    let result = if materialized {
+        job.execute_batches(vec![source_batch]).await
+    } else {
+        let reader = Box::new(RecordBatchIterator::new([Ok(source_batch)], schema));
+        job.execute(reader_to_stream(reader)).await
+    };
 
     assert!(
         result.is_err(),
