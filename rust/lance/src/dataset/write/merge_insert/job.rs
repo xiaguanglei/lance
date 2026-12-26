@@ -59,7 +59,6 @@ use datafusion::{
         context::{SessionConfig, SessionContext},
         memory_pool::PeakRecordingPool,
         runtime_env::RuntimeEnv,
-        session_state::SessionStateBuilder,
     },
     logical_expr::{self, Expr, ExpressionPlacement, Extension, JoinType, LogicalPlan},
     optimizer::simplify_expressions::{ExprSimplifier, SimplifyContext},
@@ -3131,9 +3130,12 @@ fn merge_session_context(
     target_partitions: Option<usize>,
     join_reordering: bool,
 ) -> SessionContext {
-    let mut config = job
-        .spill_session_context
-        .copied_config()
+    // state() returns an owned snapshot. Adjust its config without rebuilding
+    // the function registry or changing the job's indexed join settings.
+    let mut state = job.spill_session_context.state();
+    let mut config = state
+        .config()
+        .clone()
         // The job's config carries the indexed join's small batches;
         // the plan path keeps DataFusion's default.
         .with_batch_size(SessionConfig::default().batch_size());
@@ -3147,12 +3149,7 @@ fn merge_session_context(
     // TODO(#13040): turn back on once Lance depends on DataFusion 55.4 or 56.
     optimizer.enable_round_robin_repartition = false;
     optimizer.join_reordering = join_reordering;
-    // Derive from the job's session rather than its config and runtime
-    // alone, so the functions registered on it, such as Lance's UDFs,
-    // stay available to providers that plan their scans in this session.
-    let state = SessionStateBuilder::new_from_existing(job.spill_session_context.state())
-        .with_config(config)
-        .build();
+    *state.config_mut() = config;
     SessionContext::new_with_state(state)
 }
 

@@ -190,6 +190,8 @@ async fn test_merge_budget_shares_the_job_pool() {
     assert_eq!(target_scan_batch_rows(&wide, 1024), Some(1));
 
     let job = update_job(Arc::new(wide));
+    let job_state = job.spill_session_context.state();
+    let job_config = job_state.config();
     let pool_bytes = job.spill_execution_options.mem_pool_size();
     let budget = MergeBudget::new(
         &job,
@@ -204,7 +206,13 @@ async fn test_merge_budget_shares_the_job_pool() {
     );
     assert_eq!(budget.build_bytes, pool_bytes / 2);
     assert!(budget.scan.batch_rows.is_some());
-    let config = budget.session_ctx.state().config().clone();
+    let state = budget.session_ctx.state();
+    assert!(Arc::ptr_eq(
+        &state.scalar_functions()["any_element"],
+        &job_state.scalar_functions()["any_element"]
+    ));
+    let config = state.config();
+    assert_eq!(config.target_partitions(), job_config.target_partitions());
     assert!(!config.options().optimizer.join_reordering);
     assert!(!config.options().optimizer.repartition_joins);
     assert!(!config.options().optimizer.enable_round_robin_repartition);
@@ -241,6 +249,17 @@ async fn test_merge_budget_shares_the_job_pool() {
     assert_eq!(pinned.build_side, BuildSide::Target);
     let pinned_config = pinned.session_ctx.state().config().clone();
     assert!(!pinned_config.options().optimizer.join_reordering);
+
+    let unchanged = job.spill_session_context.copied_config();
+    assert_eq!(unchanged.batch_size(), job_config.batch_size());
+    assert_eq!(
+        unchanged.target_partitions(),
+        job_config.target_partitions()
+    );
+    assert_eq!(
+        unchanged.options().optimizer.join_reordering,
+        job_config.options().optimizer.join_reordering
+    );
 
     let narrow = lance_datagen::gen_batch()
         .col("key", array::step::<UInt32Type>())
