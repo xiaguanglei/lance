@@ -11,7 +11,6 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
-use bytes::Bytes;
 use futures::StreamExt;
 use futures::stream::FuturesOrdered;
 use lance_core::{Error, Result, datatypes::Schema};
@@ -27,7 +26,7 @@ use tokio::sync::mpsc;
 
 use super::seed_carry::{self, SourceSeeds};
 use super::writer::WriterState;
-use super::{BinaryCopyInput, BinaryCopyInputs, read_page_batch};
+use super::{BinaryCopyInput, BinaryCopyInputs, FetchedBuffers, read_page_batch};
 use crate::optimize::budget::ConstrainedCompactionPolicy;
 use crate::optimize::io_pool::{ByteBudget, ByteBudgetGuard, CompactionIoPool};
 use crate::write::cleanup_data_fragments;
@@ -106,8 +105,8 @@ impl PendingWork<'_> {
 
 pub(super) enum FetchedUnit {
     StartFile(Vec<Arc<ColumnInfo>>),
-    PageBatch(PageBatchSpec, Vec<Bytes>, Option<ByteBudgetGuard>),
-    ColumnBufferBatch(ColBufSpec, Vec<Bytes>, Option<ByteBudgetGuard>),
+    PageBatch(PageBatchSpec, FetchedBuffers, Option<ByteBudgetGuard>),
+    ColumnBufferBatch(ColBufSpec, FetchedBuffers, Option<ByteBudgetGuard>),
     FileSeeds(SourceSeeds, u64, Option<ByteBudgetGuard>),
 }
 
@@ -131,7 +130,7 @@ async fn fetch_unit(work: PendingWork<'_>, guard: Option<ByteBudgetGuard>) -> Re
             batch_bytes,
         } => {
             let buffers = if ranges.is_empty() {
-                Vec::new()
+                FetchedBuffers::default()
             } else {
                 #[cfg(test)]
                 super::record_test_binary_copy_col_buffer_read(ranges.len(), batch_bytes);

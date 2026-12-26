@@ -11,7 +11,7 @@ use lance_file::reader::CachedFileMetadata;
 use lance_file::version::ConcreteFileVersion;
 use lance_file::versions as file_versions;
 use lance_file::writer::{FileWriter, FileWriterOptions};
-use lance_io::scheduler::FileScheduler;
+use lance_io::scheduler::{FileScheduler, SubmittedRequest, SyncReadReservation};
 use lance_table::format::index_seed::SEED_META_KEY_PREFIX;
 use lance_table::format::{DataFile, Fragment};
 
@@ -136,15 +136,34 @@ pub(super) fn record_test_binary_copy_col_buffer_read(ranges: usize, bytes: u64)
     });
 }
 
+#[derive(Debug, Default)]
+pub(super) struct FetchedBuffers {
+    pub(super) bytes: Vec<Bytes>,
+    // Synchronous reads can wait in the pipeline. Keep their scheduler
+    // reservation until the writer consumes the buffers or drops the batch.
+    _reservation: Option<SyncReadReservation>,
+}
+
 pub(super) async fn read_page_batch(
     scheduler: &FileScheduler,
     ranges: Vec<Range<u64>>,
-) -> Result<Vec<Bytes>> {
+) -> Result<FetchedBuffers> {
     if ranges.is_empty() {
-        return Ok(Vec::new());
+        return Ok(FetchedBuffers::default());
     }
+    // Reading the footer of a small file already buffered the whole object.
+    let submit = |requests| async move {
+        let (bytes, reservation) = match scheduler.submit_request_or_sync(requests, 0) {
+            SubmittedRequest::Ready(result, reservation) => (result?, Some(reservation)),
+            SubmittedRequest::Pending(future) => (future.await?, None),
+        };
+        Ok(FetchedBuffers {
+            bytes,
+            _reservation: reservation,
+        })
+    };
     if ranges.is_sorted_by_key(|range| range.start) {
-        return scheduler.submit_request(ranges, 0).await;
+        return submit(ranges).await;
     }
 
     // Page buffers are listed by encoding role. A tail buffer can sit after
@@ -153,19 +172,20 @@ pub(super) async fn read_page_batch(
     let mut order = (0..expected).collect::<Vec<_>>();
     order.sort_unstable_by_key(|&index| (ranges[index].start, index));
     let requests = order.iter().map(|&index| ranges[index].clone()).collect();
-    let buffers = scheduler.submit_request(requests, 0).await?;
-    if buffers.len() != expected {
+    let mut buffers = submit(requests).await?;
+    if buffers.bytes.len() != expected {
         return Err(Error::io(format!(
             "binary copy: input at '{}' returned {} page buffers, expected {expected}",
             scheduler.reader().path(),
-            buffers.len(),
+            buffers.bytes.len(),
         )));
     }
     let mut restored = vec![Bytes::new(); expected];
-    for (index, buffer) in order.into_iter().zip(buffers) {
+    for (index, buffer) in order.into_iter().zip(buffers.bytes) {
         restored[index] = buffer;
     }
-    Ok(restored)
+    buffers.bytes = restored;
+    Ok(buffers)
 }
 
 pub(super) async fn init_writer_if_necessary(
@@ -333,4 +353,60 @@ async fn flush_footer(
     }
     writer.finish().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::FutureExt;
+    use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+    use lance_io::storage::{Path, Storage};
+    use lance_io::utils::CachedFileSize;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn buffered_page_reads_keep_order_and_reserve_bytes_until_consumed() {
+        let store = Arc::new(Storage::memory());
+        let path = Path::from("pages.lance");
+        store.put(&path, b"abcdefgh").await.unwrap();
+        let scheduler = ScanScheduler::new(
+            store,
+            SchedulerConfig {
+                io_buffer_size_bytes: 8,
+                use_lite_scheduler: Some(false),
+            },
+        );
+        let file = scheduler
+            .open_file(&path, &CachedFileSize::new(8))
+            .await
+            .unwrap();
+
+        // The cold read loads the whole object, as a footer read would.
+        let cold = read_page_batch(&file, vec![6..8]).await.unwrap();
+        assert_eq!(cold.bytes, [Bytes::from_static(b"gh")]);
+        drop(cold);
+        let batch = read_page_batch(&file, vec![4..8, 0..4])
+            .now_or_never()
+            .expect("buffered pages should not wait for the I/O queue")
+            .unwrap();
+        assert_eq!(
+            batch.bytes,
+            [Bytes::from_static(b"efgh"), Bytes::from_static(b"abcd")]
+        );
+
+        // The first batch can still be waiting for the binary-copy writer.
+        let SubmittedRequest::Pending(next) = file.submit_request_or_sync(vec![0..8], 1) else {
+            panic!("the buffered batch must hold the entire scheduling budget");
+        };
+        drop(batch);
+        let bytes = tokio::time::timeout(Duration::from_secs(1), next)
+            .await
+            .expect("dropping the batch should refund the byte reservation")
+            .unwrap();
+        assert_eq!(bytes, [Bytes::from_static(b"abcdefgh")]);
+
+        let error = read_page_batch(&file, vec![7..9]).await.unwrap_err();
+        assert!(matches!(error, Error::CorruptFile { .. }));
+        assert!(error.to_string().contains("7..9"));
+    }
 }

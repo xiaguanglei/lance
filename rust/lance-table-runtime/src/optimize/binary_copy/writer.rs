@@ -140,7 +140,7 @@ impl<'c, 'd, 'o> WriterState<'c, 'd, 'o> {
                     &mut self.current_filename,
                 )
                 .await?;
-                let mut bytes_iter = buffers.into_iter();
+                let mut bytes_iter = buffers.bytes.into_iter();
                 for (local_idx, buffer_count) in spec.buffer_counts.iter().enumerate() {
                     let page_idx = spec.page_start + local_idx;
                     let page = &spec.col_info.page_infos[page_idx];
@@ -170,7 +170,7 @@ impl<'c, 'd, 'o> WriterState<'c, 'd, 'o> {
                     &mut self.current_filename,
                 )
                 .await?;
-                let mut bytes_iter = buffers.into_iter();
+                let mut bytes_iter = buffers.bytes.into_iter();
                 for (local_idx, (_, size)) in spec.col_info.buffer_offsets_and_sizes
                     [spec.buf_start..spec.buf_end]
                     .iter()
