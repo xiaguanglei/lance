@@ -103,7 +103,24 @@ where
     }
 }
 
+#[async_trait]
 impl StreamingWriteSource for Box<dyn RecordBatchReader + Send> {
+    async fn into_stream_and_schema(self) -> Result<(SendableRecordBatchStream, Schema)> {
+        // reader_to_stream snapshots the Arrow schema and already runs every
+        // next() on a blocking thread, so inference needs no separate task.
+        let mut stream = self.into_stream();
+        let arrow_schema = stream.schema();
+        let mut schema = Schema::try_from(arrow_schema.as_ref())?;
+        let first = stream.try_next().await?;
+        if let Some(batch) = &first {
+            schema.set_dictionary(batch)?;
+        }
+        schema.validate()?;
+        let batches = futures::stream::iter(first.map(Ok)).chain(stream);
+        let adapter = RecordBatchStreamAdapter::new(arrow_schema, batches);
+        Ok((Box::pin(adapter), schema))
+    }
+
     #[inline]
     fn arrow_schema(&self) -> SchemaRef {
         RecordBatchReader::schema(self)
@@ -287,10 +304,63 @@ pub const SCALAR_INDEX_MAX_BLOCKED_METRIC: &str = "max_blocked";
 
 #[cfg(test)]
 mod tests {
-    use arrow_array::record_batch;
-    use futures::stream;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use arrow_array::{ArrayRef, DictionaryArray, record_batch, types::Int8Type};
+    use futures::{FutureExt, stream};
+    use lance_core::Error;
 
     use super::*;
+
+    #[test]
+    fn boxed_reader_rejects_invalid_schema_on_first_poll() {
+        let batch = record_batch!(("bad.name", Int32, [1])).unwrap();
+        let schema = batch.schema();
+        let reader: Box<dyn RecordBatchReader + Send> =
+            Box::new(RecordBatchIterator::new([Ok(batch)], schema));
+        assert!(matches!(
+            reader.into_stream_and_schema().now_or_never(),
+            Some(Err(Error::Schema { message, .. })) if message.contains("bad.name")
+        ));
+    }
+
+    #[tokio::test]
+    async fn boxed_reader_infers_dictionary_and_reads_lazily_on_blocking_threads() {
+        let labels: DictionaryArray<Int8Type> = ["red", "blue"].into_iter().collect();
+        let values = labels.values().clone();
+        let batch = RecordBatch::try_from_iter([("label", Arc::new(labels) as ArrayRef)]).unwrap();
+        let runtime_thread = std::thread::current().id();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let calls = reads.clone();
+        let mut input = [Ok(batch.clone())].into_iter();
+        let batches = std::iter::from_fn(move || {
+            assert_ne!(std::thread::current().id(), runtime_thread);
+            calls.fetch_add(1, Ordering::Relaxed);
+            input.next()
+        });
+        let reader: Box<dyn RecordBatchReader + Send> =
+            Box::new(RecordBatchIterator::new(batches, batch.schema()));
+
+        let (mut stream, schema) = reader.into_stream_and_schema().await.unwrap();
+        let dictionary = schema.field("label").unwrap().dictionary.as_ref().unwrap();
+        assert_eq!(dictionary.values.as_ref().unwrap(), &values);
+        assert_eq!(stream.schema(), batch.schema());
+        assert_eq!(stream.try_next().await.unwrap(), Some(batch));
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        assert_eq!(stream.try_next().await.unwrap(), None);
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "reader panic")]
+    async fn boxed_reader_propagates_first_batch_panic() {
+        let schema = record_batch!(("id", Int32, [1])).unwrap().schema();
+        let batches = std::iter::from_fn(|| panic!("reader panic"));
+        let reader: Box<dyn RecordBatchReader + Send> =
+            Box::new(RecordBatchIterator::new(batches, schema));
+        let _ = reader.into_stream_and_schema().await;
+    }
 
     #[tokio::test]
     async fn write_source_preserves_datafusion_error_after_first_batch() {
