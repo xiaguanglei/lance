@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow_array::{RecordBatch, RecordBatchIterator};
+use arrow_array::RecordBatch;
 use futures::future::join_all;
 use humantime::format_duration;
 use lance_core::datatypes::{NullabilityComparison, Schema};
@@ -14,7 +14,7 @@ use lance_core::{Error, Result};
 use lance_file::version::ConcreteFileVersion;
 use lance_io::storage::Path;
 use lance_io::storage::Storage;
-use lance_io::stream::{SendableRecordBatchStream, StreamingWriteSource};
+use lance_io::stream::{RecordBatchStreamAdapter, SendableRecordBatchStream, StreamingWriteSource};
 use lance_table::feature_flags::ensure_supported_writer_flags;
 use lance_table::format::Fragment;
 use lance_table::io::commit::{CommitHandler, commit_handler_from_url_and_store};
@@ -184,11 +184,7 @@ impl<'a> InsertBuilder<'a> {
         self
     }
 
-    fn should_overlap_data_manifest(&self, schema: Option<&lance_core::datatypes::Schema>) -> bool {
-        let has_blob = schema.is_some_and(|s| {
-            s.fields_pre_order()
-                .any(|field| field.is_blob() || field.is_blob_v2())
-        });
+    fn should_overlap_data_manifest(&self, schema: &Schema) -> bool {
         self.params.is_some_and(|p| {
             p.overlap_data_manifest_write
                 && matches!(p.mode, WriteMode::Append)
@@ -197,7 +193,9 @@ impl<'a> InsertBuilder<'a> {
                 && p.target_all_bases.is_none()
         }) && self.dest.table().is_some()
             && self.preassigned_data_file_name.is_none()
-            && !has_blob
+            && !schema
+                .fields_pre_order()
+                .any(|field| field.is_blob() || field.is_blob_v2())
     }
 
     /// Execute the insert operation with the given data.
@@ -207,14 +205,19 @@ impl<'a> InsertBuilder<'a> {
         let scope = self.observe()?;
         let stages = scope.stages();
         let write_stage = stages.start("write_fragments");
-        let schema_hint = data
-            .first()
-            .and_then(|b| lance_core::datatypes::Schema::try_from(b.schema().as_ref()).ok());
+        let (stream, schema) = Self::prepare_batches(data)?;
         let pending = self
-            .should_overlap_data_manifest(schema_hint.as_ref())
+            .should_overlap_data_manifest(&schema)
             .then(lance_io::object_writer::PendingSinglePutCollector::new);
         let write_res = self
-            .write_uncommitted_fragments_impl(data, false, true, pending.clone())
+            .write_uncommitted_fragments_stream_impl(
+                stream,
+                schema,
+                false,
+                true,
+                pending.clone(),
+                None,
+            )
             .await;
         let (written, context) = match write_res {
             Ok(ok) => ok,
@@ -268,7 +271,7 @@ impl<'a> InsertBuilder<'a> {
                 .collect()
         });
         let pending = self
-            .should_overlap_data_manifest(Some(&schema))
+            .should_overlap_data_manifest(&schema)
             .then(lance_io::object_writer::PendingSinglePutCollector::new);
         let write_res = self
             .write_uncommitted_fragments_stream_impl(
@@ -348,8 +351,9 @@ impl<'a> InsertBuilder<'a> {
     ) -> Result<WrittenFragments> {
         let scope = self.observe()?;
         let write_stage = scope.stages().start("write_fragments");
+        let (stream, schema) = Self::prepare_batches(data)?;
         let (written, _) = self
-            .write_uncommitted_fragments_impl(data, true, false, None)
+            .write_uncommitted_fragments_stream_impl(stream, schema, true, false, None, None)
             .await?;
         write_stage.complete();
         scope.finish();
@@ -365,8 +369,9 @@ impl<'a> InsertBuilder<'a> {
     ) -> Result<(WrittenFragments, CommitArtifacts)> {
         let scope = self.observe()?;
         let write_stage = scope.stages().start("write_fragments");
+        let (stream, schema) = Self::prepare_batches(data)?;
         let (written, context) = self
-            .write_uncommitted_fragments_impl(data, true, true, None)
+            .write_uncommitted_fragments_stream_impl(stream, schema, true, true, None, None)
             .await?;
         let artifacts = Self::build_commit_artifacts(&written, &context);
         write_stage.complete();
@@ -438,8 +443,9 @@ impl<'a> InsertBuilder<'a> {
     pub async fn execute_uncommitted(&self, data: Vec<RecordBatch>) -> Result<Transaction> {
         let scope = self.observe()?;
         let write_stage = scope.stages().start("write_fragments");
+        let (stream, schema) = Self::prepare_batches(data)?;
         let (written, context) = self
-            .write_uncommitted_fragments_impl(data, true, false, None)
+            .write_uncommitted_fragments_stream_impl(stream, schema, true, false, None, None)
             .await?;
         let transaction = Self::build_transaction(written, &context)?;
         write_stage.complete();
@@ -537,37 +543,28 @@ impl<'a> InsertBuilder<'a> {
         Ok(table)
     }
 
-    async fn write_uncommitted_fragments_impl(
-        &self,
-        data: Vec<RecordBatch>,
-        staged: bool,
-        track_blob_payloads: bool,
-        pending_single_puts: Option<lance_io::object_writer::PendingSinglePutCollector>,
-    ) -> Result<(WrittenFragments, WriteContext<'_>)> {
-        // TODO: This should be able to split the data up based on max_rows_per_file
-        // and write in parallel. https://github.com/lance-format/lance/issues/1980
-        if data.is_empty() {
+    /// In-memory batches need no blocking task for each reader step. Keep the
+    /// first batch in the stream after using it to infer dictionary values.
+    fn prepare_batches(data: Vec<RecordBatch>) -> Result<(SendableRecordBatchStream, Schema)> {
+        let Some((first, rest)) = data.split_first() else {
             return Err(Error::invalid_input_source("No data to write".into()));
-        }
-        let schema = data[0].schema();
-        for batch in data.iter().skip(1) {
-            if batch.schema() != schema {
+        };
+        let arrow_schema = first.schema();
+        for batch in rest {
+            if batch.schema() != arrow_schema {
                 return Err(Error::invalid_input_source(
                     "All record batches must have the same schema".into(),
                 ));
             }
         }
-        let reader = RecordBatchIterator::new(data.into_iter().map(Ok), schema);
-        let (stream, schema) = StreamingWriteSource::into_stream_and_schema(reader).await?;
-        self.write_uncommitted_fragments_stream_impl(
-            stream,
-            schema,
-            staged,
-            track_blob_payloads,
-            pending_single_puts,
-            None,
-        )
-        .await
+        let mut schema = Schema::try_from(arrow_schema.as_ref())?;
+        schema.set_dictionary(first)?;
+        schema.validate()?;
+        let stream = RecordBatchStreamAdapter::new(
+            arrow_schema,
+            futures::stream::iter(data.into_iter().map(Ok)),
+        );
+        Ok((Box::pin(stream), schema))
     }
 
     /// Write data files, but don't commit the transaction yet.
@@ -985,4 +982,50 @@ fn reject_staged_non_reusable_create(context: &WriteContext<'_>) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::{ArrayRef, DictionaryArray, record_batch, types::Int8Type};
+    use futures::{FutureExt, TryStreamExt};
+    use rstest::rstest;
+
+    #[test]
+    fn in_memory_batches_are_ready_with_first_batch_dictionary() {
+        let labels: DictionaryArray<Int8Type> = ["red", "blue", "red"].into_iter().collect();
+        let values = labels.values().clone();
+        let batch = RecordBatch::try_from_iter([("label", Arc::new(labels) as ArrayRef)]).unwrap();
+        let batches = vec![batch.slice(0, 1), batch.slice(1, 0), batch.slice(1, 2)];
+        let (stream, schema) = InsertBuilder::prepare_batches(batches.clone()).unwrap();
+        let dictionary = schema.field("label").unwrap().dictionary.as_ref().unwrap();
+        assert_eq!(dictionary.values.as_ref().unwrap(), &values);
+        assert_eq!(stream.schema(), batch.schema());
+        // Every batch, including the first, and EOF are available without a runtime.
+        let actual = stream
+            .try_collect::<Vec<_>>()
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+        assert_eq!(actual, batches);
+    }
+
+    #[rstest]
+    #[case::empty(vec![], "No data to write")]
+    #[case::mismatched(
+        vec![record_batch!(("value", Int32, [1])).unwrap(), record_batch!(("other", Int32, [2])).unwrap()],
+        "All record batches must have the same schema"
+    )]
+    #[tokio::test]
+    async fn in_memory_batches_reject_invalid_inputs(
+        #[case] batches: Vec<RecordBatch>,
+        #[case] message: &str,
+    ) {
+        let error = InsertBuilder::new("memory://")
+            .execute(batches)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains(message));
+    }
 }

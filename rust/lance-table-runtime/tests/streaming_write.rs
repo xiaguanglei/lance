@@ -992,7 +992,11 @@ async fn write_uncommitted_fragments_returns_physical_artifacts_without_transact
     } else {
         InsertBuilder::new(table.clone())
             .with_params(&append_params)
-            .write_uncommitted_fragments(vec![append_batch])
+            .write_uncommitted_fragments(vec![
+                append_batch.slice(0, 1),
+                append_batch.slice(1, 0),
+                append_batch.slice(1, 2),
+            ])
             .await
             .unwrap()
     };
@@ -1020,6 +1024,11 @@ async fn write_uncommitted_fragments_returns_physical_artifacts_without_transact
         .unwrap();
     assert_eq!(committed.version_id(), 2);
     assert_eq!(committed.count_rows().await.unwrap(), 5);
+    let taken = committed
+        .take(&[2, 3, 4], committed.schema())
+        .await
+        .unwrap();
+    assert_eq!(values(&taken), &[3, 4, 5]);
 }
 
 #[rstest]
